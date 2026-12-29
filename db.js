@@ -1,3 +1,4 @@
+import {compactProperty} from './inventory-projection.js?v=0787';
 import { openIndexedDatabase, readStoreCounts } from './idb-open.js?v=0786';
 import { isDemandRequest } from './intent-utils.js?v=0786';
 import { extractLocationTerms, bestZone } from './location-utils.js?v=0786';
@@ -387,12 +388,34 @@ export async function getRecentImports(limit = 8) {
   return out;
 }
 
-export async function getAllProperties() {
-  const db = await openDB();
-  const tx = db.transaction(PROP_STORE, 'readonly');
-  const items = await reqP(tx.objectStore(PROP_STORE).getAll());
-  db.close();
-  return items;
+export async function iterateProperties(visit,options={}){
+  return iterateStore(PROP_STORE,visit,options);
+}
+// Reopen transactions between bounded pages; application work never stalls a live transaction.
+export async function iterateStore(name,visit,{batchSize=32,project=x=>x}={}){
+  const db=await openDB();let key,finished=false;
+  batchSize=Math.max(1,Math.min(100,Number(batchSize)||32));
+  try{while(!finished){
+    const batch=await new Promise((resolve,reject)=>{
+      const rows=[],tx=db.transaction(name,'readonly');
+      const request=tx.objectStore(name).openCursor(key===undefined?null:IDBKeyRange.lowerBound(key,true));
+      request.onerror=()=>reject(request.error);
+      request.onsuccess=()=>{const cursor=request.result;if(!cursor){finished=true;return;}
+        key=cursor.primaryKey;rows.push(project(cursor.value));
+        if(rows.length<batchSize)cursor.continue();
+      };
+      tx.oncomplete=()=>resolve(rows);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);
+    });
+    if(batch.length&&await visit(batch)===false)break;
+    batch.length=0;await new Promise(resolve=>setTimeout(resolve,0));
+  }}finally{db.close();}
+}
+export async function getCompactProperties(){
+  const rows=[];await iterateProperties(batch=>{rows.push(...batch);},{project:compactProperty});return rows;
+}
+export async function getAllProperties(){return getCompactProperties();}
+export async function getPropertyById(id){
+  const db=await openDB();try{return await reqP(db.transaction(PROP_STORE,'readonly').objectStore(PROP_STORE).get(id));}finally{db.close();}
 }
 
 export async function getPropertiesByIds(ids=[]) {
@@ -718,8 +741,15 @@ export async function syncRadarCore(rawRecords=[],consolidatedRecords=[]){
 
   // Load the parallel layer once, compute changes in memory, then commit in a
   // single IndexedDB transaction. This matters on iPhone with large inventories.
-  const existingSources=await reqP(db.transaction(SOURCE_POST_STORE,'readonly').objectStore(SOURCE_POST_STORE).getAll());
-  const allMasters=await reqP(db.transaction(MASTER_STORE,'readonly').objectStore(MASTER_STORE).getAll());
+  const legacyIds=new Set(consolidatedRecords.flatMap(row=>row.merged_ids||[row.id]));
+  const linkedSources=[];
+  for(const id of legacyIds)linkedSources.push(...await allByIndex(db.transaction(SOURCE_POST_STORE,'readonly').objectStore(SOURCE_POST_STORE),'legacy_property_id',id));
+  const linkedMasterIds=[...new Set(linkedSources.map(row=>row.master_id).filter(Boolean))];
+  const allMasters=[],existingSources=[];
+  for(const id of linkedMasterIds){
+    const row=await reqP(db.transaction(MASTER_STORE,'readonly').objectStore(MASTER_STORE).get(id));if(row)allMasters.push(row);
+    existingSources.push(...await allByIndex(db.transaction(SOURCE_POST_STORE,'readonly').objectStore(SOURCE_POST_STORE),'master_id',id));
+  }
   const postMap=new Map(existingSources.map(x=>[x.id,x]));
   const masterMap=new Map(allMasters.map(x=>[x.id,x]));
   const legacyToMasters=new Map();

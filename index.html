@@ -34,15 +34,16 @@
       <div><strong id="importCount">0</strong><span>grupos</span></div>
     </section>
 
-    <div class="vigencyBanner"><b>Inventario vigente</b><span>Últimos 60 días · fechas WhatsApp normalizadas</span></div>
+    <div class="vigencyBanner"><b>Segmentación inteligente</b><span>Recomendado: últimos 20 días · archivo disponible hasta 60 días</span></div>
 
     <section id="viewSearch" class="view active">
       <div class="searchHero">
         <label class="quickSearch">
           <span>⌕</span>
-          <input id="q" placeholder="Ej. apartamento Mañongo planta" autocomplete="off" />
+          <input id="q" placeholder="Ej. apartamento en San Diego de 3 habitaciones en Residencial San Francisco" autocomplete="off" />
         </label>
         <button id="searchBtn" class="primary">Buscar propiedades</button>
+        <div id="smartQueryChips" class="smartQueryChips" hidden></div>
         <small id="intelligenceStatus" role="status"></small>
         <small id="searchIndexStatus" role="status">Preparando búsqueda</small>
       </div>
@@ -98,10 +99,12 @@
           </label>
           <label>Vigencia
             <select id="maxAge">
-              <option value="">Cualquier fecha</option>
+              <option value="20" selected>Últimos 20 días (recomendado)</option>
               <option value="7">Últimos 7 días</option>
               <option value="14">Últimos 14 días</option>
-              <option value="21">Últimos 21 días</option><option value="60">Últimos 60 días</option>
+              <option value="30">Últimos 30 días</option>
+              <option value="60">Últimos 60 días</option>
+              <option value="">Cualquier fecha (hasta 60 d)</option>
             </select>
           </label>
         </div>
@@ -120,11 +123,30 @@
         <div class="filterActions">
           <button id="clearFilters" class="ghost">Limpiar filtros</button>
           <select id="sortMode" aria-label="Ordenar">
+            <option value="relevance" selected>Más relevantes</option>
             <option value="recent">Más recientes</option>
             <option value="price_asc">Menor precio</option>
             <option value="price_desc">Mayor precio</option>
             <option value="appearances">Más republicadas</option>
           </select>
+        </div>
+      </details>
+
+      <details id="agentDemandShortcut" class="card agentDemandShortcut">
+        <summary>
+          <div>
+            <b>Solicitudes de agentes · Mis captaciones</b>
+            <small id="agentDemandSubtitle">Detecta colegas buscando propiedades que tú tienes</small>
+          </div>
+          <span id="agentDemandBadge" class="agentDemandBadge">0</span>
+        </summary>
+        <div class="agentDemandShortcutBody">
+          <div id="agentOwnMatchesList"></div>
+          <div class="agentDemandTools">
+            <input id="agentDemandSearch" placeholder="Filtrar solicitudes de colegas (ej. San Diego, 3 hab)..." autocomplete="off" />
+            <button id="openAllAgentDemands" class="ghost" type="button">Ver panel completo</button>
+          </div>
+          <div id="agentRecentDemandsList"></div>
         </div>
       </details>
 

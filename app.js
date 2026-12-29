@@ -2,7 +2,7 @@ import {SearchWorkerController} from './search-worker-controller.js?v=0786';
 
 import {
   mergeProperties, patchPropertyPriceAudits, findImportCheckpointByFileHash, saveImportCheckpoint, getStats, getRecentImports, probeLocalDatabase,
-  getAllProperties, getFavoriteIds, toggleFavorite, getPropertiesByIds,
+  getCompactProperties, getPropertyById, getFavoriteIds, toggleFavorite, getPropertiesByIds,
   learnContactsFromProperties, upsertContacts, getAllContacts, getContactStats,
   ensureLocationCatalogSeed, getLocationCatalog, getLocationStats, getLocationPendings, recordLocationPendings,
   linkLocationPending, createZoneFromPending, createComplexFromPending, discardLocationPending, rematchAllPropertyLocations,
@@ -29,7 +29,8 @@ import {
   uploadDropboxFile, redirectUri as dropboxRedirectUri
 } from './dropbox.js?v=0786';
 import { parseContactBlob, buildContactIndex, resolvePropertyContact, displayPhone } from './contact-utils.js?v=0786';
-import { normLocation } from './location-catalog.js?v=0786';
+import { normLocation, resolveLocationRecord } from './location-catalog.js?v=0786';
+import { parseSmartQuery } from './smart-search.js?v=0786';
 import { BUYER_FEATURES, buyerCriteriaText, buyerWhatsAppHref } from './buyer-utils.js?v=0786';
 import { legacyBuyerToClientDemand, evaluateDemandProperty } from './core/radar/demand-engine.js';
 import { findMasterCandidates, candidateDecision, probableCaptorForMaster, sourceLabel } from './external-source-utils.js?v=0786';
@@ -53,7 +54,8 @@ const $ = (q) => document.querySelector(q);
 let selectedFiles = [];
 let zipBatchRunning = false;
 let failedZipNames = new Set();
-const demandEngineEnabled=radarDemandEngineEnabled({RADAR_DEMAND_ENGINE_ENABLED:globalThis.RADAR_DEMAND_ENGINE_ENABLED||localStorage.getItem('RADAR_DEMAND_ENGINE_ENABLED')||''});
+const storedDemandFlag=globalThis.RADAR_DEMAND_ENGINE_ENABLED??localStorage.getItem('RADAR_DEMAND_ENGINE_ENABLED');
+const demandEngineEnabled=radarDemandEngineEnabled({RADAR_DEMAND_ENGINE_ENABLED:storedDemandFlag===''||storedDemandFlag==null?'true':storedDemandFlag});
 let allProperties = [];
 let favoriteIds = new Set();
 let currentResults = [];
@@ -114,9 +116,9 @@ function restoreSearchFormState(){
       if((locationCatalog.zones||[]).some(z=>z.id===v))return v;
       return (locationCatalog.zones||[]).find(z=>normLoc(z.nombre)===normLoc(v))?.id||null;
     }).filter(Boolean));
-    v('minPrice',s.minPrice);v('maxPrice',s.maxPrice);v('bedrooms',s.bedrooms);v('bathrooms',s.bathrooms);v('parking',s.parking);v('minArea',s.minArea);v('maxArea',s.maxArea);v('maxAge',s.maxAge);v('sortMode',s.sortMode);
+    v('minPrice',s.minPrice);v('maxPrice',s.maxPrice);v('bedrooms',s.bedrooms);v('bathrooms',s.bathrooms);v('parking',s.parking);v('minArea',s.minArea);v('maxArea',s.maxArea);v('maxAge',s.maxAge??'20');v('sortMode',s.sortMode||'relevance');
     c('planta100',s.planta100);c('planta',s.planta);c('pozo',s.pozo);c('tanque',s.tanque);c('amoblado',s.amoblado);c('financiamiento',s.financiamiento);c('piscina',s.piscina);c('onlyPhone',s.onlyPhone);
-    visibleCount=Math.max(30,Number(s.visibleCount||30)); updateSelectorUI(); return true;
+    visibleCount=Math.max(30,Number(s.visibleCount||30)); updateSelectorUI(); renderSmartQueryChips(); return true;
   }catch{return false;}
 }
 
@@ -282,11 +284,13 @@ function cardHTML(p) {
 }
 
 function bindCardActions(container) {
-  container.querySelectorAll('.expandOriginal').forEach(btn=>btn.onclick=()=>{
+  container.querySelectorAll('.expandOriginal').forEach(btn=>btn.onclick=async()=>{
     const box=btn.closest('.originalInline');
     const card=btn.closest('.propertyCard');
     if(!box) return;
     const expanded=box.classList.toggle('expanded');
+    if(expanded){const original=await getPropertyById(btn.dataset.id);if(original)box.querySelector('.originalPreview').textContent=original.text||'';}
+    else box.querySelector('.originalPreview').textContent=String(box.querySelector('.originalPreview').textContent).slice(0,2048);
     btn.textContent=expanded?'Contraer mensaje ↑':'Mostrar mensaje completo ↓';
     if(card) rememberSearchPosition(card.dataset.id);
   });
@@ -302,7 +306,11 @@ function bindCardActions(container) {
     await refreshStatsOnly(allProperties.length);
     if ($('#viewSaved').classList.contains('active')) renderSaved();
   });
-  container.querySelectorAll('a.whatsapp').forEach(link => link.addEventListener('click',()=>rememberSearchPosition(link.dataset.id)));
+  container.querySelectorAll('a.whatsapp').forEach(link => link.addEventListener('click',async event=>{
+    event.preventDefault();rememberSearchPosition(link.dataset.id);
+    const original=await getPropertyById(link.dataset.id);
+    if(original)window.location.assign(buildWhatsAppHref(original));
+  }));
 }
 
 function getFilters() {
@@ -345,8 +353,20 @@ function getSearchController(){
   if(!searchController)searchController=new SearchWorkerController({onStatus:text=>{$('#searchIndexStatus').textContent=text;},onMetric:searchMetric});
   return searchController;
 }
+function renderSmartQueryChips() {
+  const box = $('#smartQueryChips');
+  if (!box || typeof parseSmartQuery !== 'function') return;
+  const parsed = parseSmartQuery($('#q')?.value || '');
+  const maxAge = $('#maxAge')?.value;
+  const chips = [...parsed.chips];
+  if (maxAge) chips.push(`≤ ${maxAge} días`);
+  if (!parsed.raw && !maxAge) { box.hidden = true; box.innerHTML = ''; return; }
+  box.hidden = false;
+  box.innerHTML = (parsed.raw ? '<span class="smartChipLabel">Entendido:</span>' : '') + chips.map(c => `<span class="smartChip">${esc(c)}</span>`).join('');
+}
 async function runSearch(resetVisible=true,{persist=true}={}) {
   const started=performance.now(),generation=++searchGeneration;
+  renderSmartQueryChips();
   const f=getFilters(), mode=$('#sortMode').value;
   const button=$('#searchBtn');
   button.textContent='Buscando…'; button.setAttribute('aria-busy','true');
@@ -381,15 +401,16 @@ function renderResults() {
 $('#loadMore').onclick = () => { visibleCount += 30; renderResults(); rememberSearchPosition(); };
 $('#searchBtn').onclick = () => runSearch();
 $('#q').addEventListener('keydown',e=>{if(e.key==='Enter')e.preventDefault();});
-['q','residence','minPrice','maxPrice','minArea','maxArea'].forEach(id=>$('#'+id).addEventListener('input',()=>rememberSearchPosition()));
-['operation','bedrooms','bathrooms','parking','maxAge','sortMode','planta100','planta','pozo','tanque','amoblado','financiamiento','piscina','onlyPhone'].forEach(id=>$('#'+id).addEventListener('change',()=>rememberSearchPosition()));
+['q','residence','minPrice','maxPrice','minArea','maxArea'].forEach(id=>$('#'+id).addEventListener('input',()=>{if(id==='q')renderSmartQueryChips();rememberSearchPosition();}));
+['operation','bedrooms','bathrooms','parking','maxAge','sortMode','planta100','planta','pozo','tanque','amoblado','financiamiento','piscina','onlyPhone'].forEach(id=>$('#'+id).addEventListener('change',()=>{if(id==='maxAge')renderSmartQueryChips();rememberSearchPosition();}));
 $('#clearFilters').onclick = () => {
-  ['q','operation','residence','minPrice','maxPrice','bedrooms','bathrooms','parking','minArea','maxArea','maxAge'].forEach(id => $('#'+id).value='');
-  $('#sortMode').value='recent';
+  ['q','operation','residence','minPrice','maxPrice','bedrooms','bathrooms','parking','minArea','maxArea'].forEach(id => $('#'+id).value='');
+  $('#maxAge').value='20';
+  $('#sortMode').value='relevance';
   ['planta100','planta','pozo','tanque','amoblado','financiamiento','piscina','onlyPhone'].forEach(id => $('#'+id).checked=false);
   selectedPropertyTypes.clear(); selectedMunicipalities.clear(); selectedZones.clear();
   [SEARCH_STATE_KEY,SEARCH_SCROLL_KEY,SEARCH_CARD_KEY].forEach(key=>sessionStorage.removeItem(key));
-  updateSelectorUI();
+  updateSelectorUI(); renderSmartQueryChips();
   runSearch(true,{persist:false});
 };
 
@@ -499,7 +520,7 @@ $('#selectorApplyBtn').onclick=()=>{
 
 async function openDetail(id,{returnToBuyerMatches=null,enrichment=null}={}) {
   detailReturnToBuyerMatches=returnToBuyerMatches;
-  const p = allProperties.find(x=>x.id===id);
+  const p = await getPropertyById(id);
   if (!p) return;
   const master=enrichment?.master||null;
   const own=enrichment?.own||null;
@@ -550,6 +571,8 @@ async function openDetail(id,{returnToBuyerMatches=null,enrichment=null}={}) {
     detailClosingToMatches=false;
   };
   $('#detailDialog').dataset.propertyId=id;
+  const whatsapp=$('#detailWhatsApp');
+  if(whatsapp)whatsapp.onclick=async event=>{event.preventDefault();const original=await getPropertyById(id);if(original)window.location.assign(buildWhatsAppHref(original));};
   if(!$('#detailDialog').open)$('#detailDialog').showModal();
   if(!enrichment)setTimeout(()=>intelligenceWorker?.postMessage({type:'detail',id}),0);
 }
@@ -741,20 +764,92 @@ $('#closeVisitDeal')?.addEventListener('click',()=>$('#visitDealDialog').close()
 $('#visitDealForm')?.addEventListener('submit',async e=>{e.preventDefault();const buyer_id=$('#vdBuyer').value.trim(),property_id=$('#vdProperty').value.trim(),next_action=$('#vdNextAction').value.trim(),next_action_at=$('#vdNextAt').value?new Date($('#vdNextAt').value).toISOString():null;await saveVisit({buyer_id,property_id,stage:$('#vdVisitStage').value,slot_at:new Date($('#vdSlot').value).toISOString(),outcome:$('#vdOutcome').value.trim(),next_action,next_action_at});await saveDeal({buyer_id,property_id,stage:$('#vdDealStage').value,offer_amount:Number($('#vdOffer').value)||null,counter_amount:Number($('#vdCounter').value)||null,documents_pending:$('#vdDocuments').value.split(',').map(x=>x.trim()).filter(Boolean),next_action,next_action_at,loss_reason:$('#vdLoss').value.trim()});$('#visitDealDialog').close();await renderControlTower();});
 async function renderRevenueAnalytics(){const box=$('#revenueAnalytics');if(!box)return;const [visits,deals]=await Promise.all([getVisits(),getDeals()]),m=commercialMetrics({visits,deals});box.innerHTML=`<div><strong>${m.visits_scheduled}</strong><span>visitas pendientes</span></div><div><strong>${m.visits_completed}</strong><span>realizadas</span></div><div><strong>${m.negotiations_active}</strong><span>negociaciones</span></div><div><strong>${m.closed_won}</strong><span>cierres ganados</span></div>`;}
 function resolveDemandTerritory(text=''){
-  const haystack=normLoc(text),rows=[...(locationCatalog.zones||[]),...(locationCatalog.municipalities||[])].map(row=>({id:row.id,name:row.nombre||row.name||''})).filter(row=>row.name&&haystack.includes(normLoc(row.name))).sort((a,b)=>b.name.length-a.name.length);
-  return rows[0]?{id:rows[0].id,query:rows[0].name}:null;
+  const resolved=resolveLocationRecord(text,locationCatalog);
+  const territoryIds=resolved.zone_id?[resolved.zone_id]:[];
+  const municipalityIds=resolved.municipality_id?[resolved.municipality_id]:[];
+  const query=[resolved.complex,resolved.zone,resolved.municipality].filter(Boolean).join(', ')||null;
+  if(!territoryIds.length&&!municipalityIds.length)return null;
+  return {id:territoryIds[0]||municipalityIds[0],territory_ids:territoryIds,municipality_ids:municipalityIds,query};
 }
+function demandWhatsAppHref(demand,master=null){
+  const rawPhone=demand?.requester_phone||contactIndex?.byName?.get?.(normLoc(demand?.requester_observed||''))?.phone||'';
+  const num=whatsappNumber(rawPhone);
+  if(!num)return '';
+  const propLabel=master?[master.property_type,master.residence||master.zone||master.municipality,master.price_usd?formatMoney(master.price_usd):null].filter(Boolean).join(' · '):'una propiedad disponible';
+  const text=`Hola colega${demand?.requester_observed?` ${demand.requester_observed}`:''}, vi tu solicitud en el grupo y tengo captación propia que coincide: ${propLabel}. ¿Te comparto los detalles?`;
+  return `https://wa.me/${num}?text=${encodeURIComponent(text)}`;
+}
+let cachedAgentDemandData=null;
+function renderAgentDemandShortcutList(data){
+  const ownBox=$('#agentOwnMatchesList'),recentBox=$('#agentRecentDemandsList'),badge=$('#agentDemandBadge'),sub=$('#agentDemandSubtitle');
+  if(!ownBox||!recentBox||!data)return;
+  const q=normLoc($('#agentDemandSearch')?.value||'');
+  const {market,ownOpportunities,demandMap,masterMap,scoreByOpportunity,ownCount}=data;
+  const activeOwn=ownOpportunities.filter(r=>r.status==='ACTIVE');
+  if(badge)badge.textContent=activeOwn.length?`${activeOwn.length} match · ${market.length}`:String(market.length);
+  if(sub)sub.textContent=activeOwn.length?`${activeOwn.length} agente(s) solicitan propiedades que coinciden con tus captaciones propias`:ownCount?`${ownCount} captación(es) propia(s) vigilando ${market.length} solicitud(es) de colegas`:`Marca tus propiedades como “Captación propia” para cruzarlas con ${market.length} solicitud(es) de colegas`;
+  const filteredOwn=activeOwn.filter(row=>{
+    if(!q)return true;
+    const d=demandMap.get(row.demand_id),m=masterMap.get(row.property_id);
+    return normLoc(`${d?.requester_observed||''} ${d?.group_name||''} ${d?.raw_text||''} ${m?.residence||''} ${m?.zone||''} ${m?.municipality||''} ${m?.property_type||''}`).includes(q);
+  });
+  ownBox.innerHTML=filteredOwn.length?`<div class="agentOwnSectionTitle">⚡ Agentes solicitando tus captaciones</div>`+filteredOwn.slice(0,12).map(row=>{
+    const d=demandMap.get(row.demand_id),m=masterMap.get(row.property_id),score=scoreByOpportunity.get(row.id)||{},wa=demandWhatsAppHref(d,m);
+    const propTitle=[m?.property_type,m?.residence||m?.zone||m?.municipality,m?.price_usd?formatMoney(m.price_usd):null].filter(Boolean).join(' · ')||'Tu captación';
+    return `<article class="agentOwnMatchCard">
+      <div class="agentOwnHead"><b>${buyerEsc(d?.requester_observed||'Agente colega')} solicita tu captación</b><span class="agentMatchPill">${buyerEsc(row.classification||'MATCH')} · ${Number(score.ready_score||score.fit_score||0)}%</span></div>
+      <div class="agentOwnProp">Tu captación: <strong>${buyerEsc(propTitle)}</strong></div>
+      <p class="agentDemandText">${buyerEsc((d?.raw_text||'').slice(0,220))}</p>
+      <div class="agentDemandMeta"><span>${buyerEsc(d?.group_name||'Grupo WhatsApp')}</span><span>${buyerEsc(d?.last_seen_at?String(d.last_seen_at).slice(0,10):'Reciente')}</span></div>
+      <div class="agentDemandActions">${wa?`<a class="primary agentWaBtn" href="${wa}" target="_blank" rel="noopener noreferrer">Responder por WhatsApp</a>`:''}<button class="ghost agentOpenPropBtn" type="button" data-master="${buyerEsc(m?.id||'')}">Ver captación</button></div>
+    </article>`;
+  }).join(''):`<div class="agentOwnHint">${ownCount?'Ningún agente coincide aún con tus captaciones propias.':'Tip: abre cualquier propiedad que sea tuya y márcala como <b>Captación propia</b> para recibir alertas aquí cuando un colega la solicite.'}</div>`;
+  ownBox.querySelectorAll('.agentOpenPropBtn').forEach(btn=>btn.onclick=async()=>{const mid=btn.dataset.master;const prop=allProperties.find(p=>p.id===mid)||allProperties.find(p=>masterMap.get(mid)?.source_ids?.includes?.(p.id));if(prop)openDetail(prop.id);});
+  const recentMarket=market.filter(d=>{
+    const seen=Date.parse(d.last_seen_at||d.created_at||0);
+    if(seen&&(Date.now()-seen)>20*86400000)return false;
+    if(!q)return true;
+    return normLoc(`${d.requester_observed||''} ${d.group_name||''} ${d.raw_text||''} ${d.territory_query||''} ${(d.property_types||[]).join(' ')}`).includes(q);
+  }).sort((a,b)=>Date.parse(b.last_seen_at||b.created_at||0)-Date.parse(a.last_seen_at||a.created_at||0));
+  recentBox.innerHTML=recentMarket.length?`<div class="agentOwnSectionTitle">Solicitudes recientes de colegas (≤ 20 días)</div>`+recentMarket.slice(0,15).map(d=>{
+    const wa=demandWhatsAppHref(d);
+    return `<article class="agentDemandRow">
+      <div class="agentDemandRowHead"><b>${buyerEsc(d.requester_observed||'Agente')}</b><span>${buyerEsc(d.group_name||'Grupo')} · ${buyerEsc(d.last_seen_at?String(d.last_seen_at).slice(0,10):'')}</span></div>
+      <p class="agentDemandText">${buyerEsc((d.raw_text||'').slice(0,220))}</p>
+      ${wa?`<a class="miniGhost agentWaMini" href="${wa}" target="_blank" rel="noopener noreferrer">Escribir por WhatsApp</a>`:''}
+    </article>`;
+  }).join(''):'<div class="empty">Sin solicitudes de colegas en los últimos 20 días (se capturan al importar chats).</div>';
+}
+async function refreshAgentDemandShortcut(){
+  if(!demandEngineEnabled||!$('#agentDemandShortcut'))return;
+  try{
+    const [demands,opportunities,scores,masters]=await Promise.all([getDemands(),getOpportunities(),getOpportunityScores(),getMasterProperties()]);
+    const scoreByOpportunity=new Map();
+    for(const score of scores){const old=scoreByOpportunity.get(score.opportunity_id);if(!old||String(score.created_at)>String(old.created_at))scoreByOpportunity.set(score.opportunity_id,score);}
+    const market=demands.filter(row=>row.origin==='MARKET');
+    const ownOpportunities=opportunities.filter(row=>row.opportunity_type==='BROKER_OWN_LISTING');
+    const ownCount=masters.filter(m=>m.ownership_scope==='OWN').length;
+    cachedAgentDemandData={market,ownOpportunities,demandMap:new Map(demands.map(r=>[r.id,r])),masterMap:new Map(masters.map(r=>[r.id,r])),scoreByOpportunity,ownCount};
+    renderAgentDemandShortcutList(cachedAgentDemandData);
+  }catch{}
+}
+$('#agentDemandShortcut')?.addEventListener('toggle',e=>{if(e.target.open)refreshAgentDemandShortcut();});
+$('#agentDemandSearch')?.addEventListener('input',()=>{if(cachedAgentDemandData)renderAgentDemandShortcutList(cachedAgentDemandData);});
+$('#openAllAgentDemands')?.addEventListener('click',()=>{showView('viewBuyers');setTimeout(()=>$('#demandCommercialPanel')?.scrollIntoView({behavior:'smooth'}),150);});
 async function refreshDemandCommercialPanel(){
   const panel=$('#demandCommercialPanel');if(!panel||!demandEngineEnabled)return;panel.hidden=false;
   const [clients,demands,opportunities,scores,masters]=await Promise.all([getClients(),getDemands(),getOpportunities(),getOpportunityScores(),getMasterProperties()]),scoreByOpportunity=new Map();
   for(const score of scores){const old=scoreByOpportunity.get(score.opportunity_id);if(!old||String(score.created_at)>String(old.created_at))scoreByOpportunity.set(score.opportunity_id,score);}
   const market=demands.filter(row=>row.origin==='MARKET'),active=opportunities.filter(row=>row.status==='ACTIVE');
-  $('#demandCommercialSummary').innerHTML=`<div><strong>${clients.length}</strong><span>clientes</span></div><div><strong>${demands.length}</strong><span>demandas</span></div><div><strong>${active.length}</strong><span>oportunidades</span></div>`;
-  const demandCard=row=>`<article class="buyerCard"><div class="buyerCardTop"><div><h3>${buyerEsc(row.origin==='CLIENT'?'Demanda cliente':'Solicitud mercado')}</h3><p>${buyerEsc(row.raw_text||buyerCriteriaText(row,locationCatalog))}</p></div><span class="buyerStatus active">${buyerEsc(row.status)}</span></div></article>`;
+  const ownMatches=active.filter(row=>row.opportunity_type==='BROKER_OWN_LISTING');
+  $('#demandCommercialSummary').innerHTML=`<div><strong>${clients.length}</strong><span>clientes</span></div><div><strong>${market.length}</strong><span>solicitudes agentes</span></div><div><strong>${ownMatches.length}/${active.length}</strong><span>tus captaciones / total</span></div>`;
+  const demandCard=row=>{const wa=row.origin==='MARKET'?demandWhatsAppHref(row):'';return `<article class="buyerCard"><div class="buyerCardTop"><div><h3>${buyerEsc(row.origin==='CLIENT'?'Demanda cliente':(row.requester_observed||'Solicitud de agente'))}</h3><p>${buyerEsc(row.raw_text||buyerCriteriaText(row,locationCatalog))}</p>${row.group_name?`<small>${buyerEsc(row.group_name)} · ${buyerEsc(row.last_seen_at?String(row.last_seen_at).slice(0,10):'')}</small>`:''}</div><span class="buyerStatus active">${buyerEsc(row.status)}</span></div>${wa?`<a class="ghost" href="${wa}" target="_blank" rel="noopener noreferrer">Responder por WhatsApp</a>`:''}</article>`;};
   $('#clientDemandList').innerHTML=demands.filter(row=>row.origin==='CLIENT').map(demandCard).join('')||'<div class="empty">Sin demandas CLIENT.</div>';
   $('#marketDemandList').innerHTML=market.map(demandCard).join('')||'<div class="empty">Sin solicitudes MARKET.</div>';
   const demandMap=new Map(demands.map(row=>[row.id,row])),masterMap=new Map(masters.map(row=>[row.id,row]));
-  $('#opportunityList').innerHTML=opportunities.map(row=>{const score=scoreByOpportunity.get(row.id)||{},demand=demandMap.get(row.demand_id),buyer=buyers.find(item=>item.id===demand?.legacy_buyer_id),master=masterMap.get(row.property_id),from=buyer?.name||(demand?.origin==='MARKET'?'Solicitud de mercado':'Comprador'),to=master?.residence||master?.property_type||'Propiedad';return `<article class="buyerMatchCard"><div class="matchScore ${row.status==='ACTIVE'?'excelente':'alternativa'}"><strong>${buyerEsc(row.classification||row.status)}</strong><span>${buyerEsc(row.opportunity_type)}</span></div><div class="matchMain"><p>${buyerEsc(from)} → ${buyerEsc(to)}</p><div class="matchMeta"><span>Fit ${Number(score.fit_score||0)}</span><span>Evidence ${Number(score.evidence_score||0)}</span><span>Availability ${Number(score.availability_score||0)}</span><span>Ready ${Number(score.ready_score||0)}</span></div><div class="matchReasons">${(row.reasons||[]).map(x=>`<span>✓ ${buyerEsc(x)}</span>`).join('')}</div><div class="matchGaps">${[...(row.gaps||[]),...(row.conflicts||[])].map(x=>`<span>△ ${buyerEsc(x)}</span>`).join('')}</div></div></article>`;}).join('')||'<div class="empty">Sin oportunidades.</div>';
+  cachedAgentDemandData={market,ownOpportunities:opportunities.filter(r=>r.opportunity_type==='BROKER_OWN_LISTING'),demandMap,masterMap,scoreByOpportunity,ownCount:masters.filter(m=>m.ownership_scope==='OWN').length};
+  renderAgentDemandShortcutList(cachedAgentDemandData);
+  $('#opportunityList').innerHTML=opportunities.map(row=>{const score=scoreByOpportunity.get(row.id)||{},demand=demandMap.get(row.demand_id),buyer=buyers.find(item=>item.id===demand?.legacy_buyer_id),master=masterMap.get(row.property_id),from=buyer?.name||(demand?.origin==='MARKET'?`Agente: ${demand.requester_observed||'Colega'}`:'Comprador'),to=master?.residence||master?.property_type||'Propiedad',wa=row.opportunity_type==='BROKER_OWN_LISTING'?demandWhatsAppHref(demand,master):'';return `<article class="buyerMatchCard"><div class="matchScore ${row.status==='ACTIVE'?'excelente':'alternativa'}"><strong>${buyerEsc(row.classification||row.status)}</strong><span>${buyerEsc(row.opportunity_type)}</span></div><div class="matchMain"><p>${buyerEsc(from)} → ${buyerEsc(to)}</p><div class="matchMeta"><span>Fit ${Number(score.fit_score||0)}</span><span>Evidence ${Number(score.evidence_score||0)}</span><span>Availability ${Number(score.availability_score||0)}</span><span>Ready ${Number(score.ready_score||0)}</span></div><div class="matchReasons">${(row.reasons||[]).map(x=>`<span>✓ ${buyerEsc(x)}</span>`).join('')}</div><div class="matchGaps">${[...(row.gaps||[]),...(row.conflicts||[])].map(x=>`<span>△ ${buyerEsc(x)}</span>`).join('')}</div>${wa?`<a class="miniGhost" href="${wa}" target="_blank" rel="noopener noreferrer">Escribir al agente por WhatsApp</a>`:''}</div></article>`;}).join('')||'<div class="empty">Sin oportunidades.</div>';
 }
 function renderBuyersList(){
   const box=$('#buyersList');if(!box)return;
@@ -1380,6 +1475,7 @@ function scheduleIntelligence(){
   if(intelligenceRunning){intelligenceAgain=true;return;}
   intelligenceRunning=true;
   setTimeout(()=>{
+    if(!searchController?.ready||$('#searchBtn').hasAttribute('aria-busy')||zipBatchRunning){intelligenceRunning=false;scheduleIntelligence();return;}
     $('#intelligenceStatus').textContent='Sincronizando inteligencia…';
     try{
       intelligenceWorker??=new Worker('./intelligence-worker.js?v=0786',{type:'module'});
@@ -1387,7 +1483,7 @@ function scheduleIntelligence(){
         if(data.type==='detail'&&$('#detailDialog').open&&$('#detailDialog').dataset.propertyId===data.id)openDetail(data.id,{returnToBuyerMatches:detailReturnToBuyerMatches,enrichment:data});
         if(data.type==='contacts'){contactDirectory=data.rows;contactIndex=data.index;}
         if(data.type==='task'&&!data.ok)diagnosticLog('background',data.name,data.error?.message||'Error','warn');
-        if(data.type==='complete'){intelligenceRunning=false;$('#intelligenceStatus').textContent='Inteligencia sincronizada';if(intelligenceAgain){intelligenceAgain=false;scheduleIntelligence();}}
+        if(data.type==='complete'){intelligenceRunning=false;$('#intelligenceStatus').textContent='Inteligencia sincronizada';refreshAgentDemandShortcut();if(intelligenceAgain){intelligenceAgain=false;scheduleIntelligence();}}
       };
       intelligenceWorker.onerror=()=>{intelligenceRunning=false;$('#intelligenceStatus').textContent='Inteligencia pendiente · operación disponible';};
       intelligenceWorker.postMessage({type:'start',demandEnabled:demandEngineEnabled});
@@ -1396,12 +1492,12 @@ function scheduleIntelligence(){
 }
 async function loadData({skipLocation=false}={}) {
   const started=performance.now();
-  allProperties=await getAllProperties();
+  allProperties=await getCompactProperties();
   ++searchGeneration;
   try{getSearchController().rebuild(allProperties).catch(error=>{$('#searchIndexStatus').textContent=error.name+': '+error.message;});}catch(error){$('#searchIndexStatus').textContent=error.name+': '+error.message;}
   try{locationCatalog=await getLocationCatalog();}catch{locationCatalog={municipalities:[],zones:[],complexes:[]};}
   favoriteIds=await getFavoriteIds();
-  buildZoneCatalog();updateSelectorUI();restoreSearchFormState();
+  buildZoneCatalog();updateSelectorUI();restoreSearchFormState();renderSmartQueryChips();
   currentResults=allProperties;visibleCount=30;renderResults();
   $('#resultCount').textContent=allProperties.length.toLocaleString('es-VE');
   $('#searchBtn').textContent='Buscar propiedades';$('#searchBtn').removeAttribute('aria-busy');

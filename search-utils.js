@@ -1,6 +1,7 @@
 import { isDemandRequest } from './intent-utils.js?v=0786';
 import { extractLocationTerms, normLoc } from './location-utils.js?v=0786';
 import { parseFlexibleDate, propertyTimestamp } from './date-utils.js?v=0786';
+import { canonSmart, parseSmartQuery, matchesSmartQuery, normalizeResidenceFilter } from './smart-search.js?v=0786';
 
 const ACCENTS = {á:'a',é:'e',í:'i',ó:'o',ú:'u',ü:'u',ñ:'n'};
 
@@ -55,27 +56,12 @@ export function effectivePhone(p) {
   return '';
 }
 
-const SEARCH_ALIAS=[
-  [/\b(?:town\s*house|townhouse|townhause|town\s*home|townhome|\bth\b)\b/g,'townhouse'],
-  [/\b(?:apto|apartamento)\b/g,'apartamento'],
-  [/\b(?:quinta|vivienda|chalet|casa)\b/g,'casa'],
-  [/\b(?:pent\s*house|penthouse|\bph\b)\b/g,'penthouse'],
-  [/\b(?:galpon|galpón)\b/g,'galpon']
-];
-function canonSearch(s=''){let x=norm(s);for(const [rx,v] of SEARCH_ALIAS)x=x.replace(rx,v);return x.replace(/\s+/g,' ').trim();}
-function editDistance1(a,b){
-  if(a===b)return true;if(Math.abs(a.length-b.length)>1)return false;
-  let i=0,j=0,d=0;while(i<a.length&&j<b.length){if(a[i]===b[j]){i++;j++;continue;}if(++d>1)return false;if(a.length>b.length)i++;else if(b.length>a.length)j++;else{i++;j++;}}return d+(i<a.length||j<b.length?1:0)<=1;
-}
-function queryMatches(q,hay,index){
-  const query=canonSearch(q); if(!query)return true;
-  const target=index.target ??= canonSearch(hay); const words=index.words ??= target.split(' ').filter(Boolean);
-  for(const t of query.split(' ').filter(Boolean)){
-    if(target.includes(t))continue;
-    if(t.length>=5 && words.some(w=>w.length>=4&&editDistance1(t,w)))continue;
-    return false;
-  }
-  return true;
+function queryMatches(p, q, hay, index, f){
+  if(!q || !String(q).trim()) return true;
+  const parsed = parseSmartQuery(q);
+  const target = index.target ??= canonSmart(hay);
+  const words = index.words ??= target.split(' ').filter(Boolean);
+  return matchesSmartQuery(p, parsed, target, words, f);
 }
 
 // Ephemeral derived strings only. Never attached to persisted property objects.
@@ -100,7 +86,7 @@ export function matchesFilters(p, f={}) {
   ].filter(Boolean).join(' '));
 
   const q = f.q || '';
-  if (q && !queryMatches(q, hay, index)) return false;
+  if (q && !queryMatches(p, q, hay, index, f)) return false;
 
   if (f.operation && p.operation !== f.operation) return false;
   const types=Array.isArray(f.property_types)?f.property_types.filter(Boolean):[];
@@ -123,8 +109,8 @@ export function matchesFilters(p, f={}) {
     if(!zones.some(z=>locationHay.includes(normLoc(z)))) return false;
   }
 
-  const residence = norm(f.residence || '');
-  if (residence && !norm(p.residence || '').includes(residence) && !(index.textHay ??= norm(p.text || '')).includes(residence)) return false;
+  const residence = normalizeResidenceFilter(f.residence || '');
+  if (residence && !norm([p.residence, p.complex_detected].filter(Boolean).join(' ')).includes(residence) && !(index.textHay ??= norm(p.text || '')).includes(residence)) return false;
 
   const minPrice = Number(f.min_price || 0);
   const maxPrice = Number(f.max_price || 0);

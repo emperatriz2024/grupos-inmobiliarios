@@ -1,40 +1,28 @@
+import {compactProperty} from './inventory-projection.js?v=0787';
 import {norm} from './search-utils.js?v=0786';
 import {normLoc,extractLocationTerms} from './location-utils.js?v=0786';
 import {isDemandRequest} from './intent-utils.js?v=0786';
 import {propertyTimestamp} from './date-utils.js?v=0786';
-const SEARCH_ALIAS=[
-  [/\b(?:town\s*house|townhouse|townhause|town\s*home|townhome|\bth\b)\b/g,'townhouse'],
-  [/\b(?:apto|apartamento)\b/g,'apartamento'],
-  [/\b(?:quinta|vivienda|chalet|casa)\b/g,'casa'],
-  [/\b(?:pent\s*house|penthouse|\bph\b)\b/g,'penthouse'],
-  [/\b(?:galpon|galpón)\b/g,'galpon']
-];
-function canonSearch(s=''){let x=norm(s);for(const [rx,v] of SEARCH_ALIAS)x=x.replace(rx,v);return x.replace(/\s+/g,' ').trim();}
-function editDistance1(a,b){
-  if(a===b)return true;if(Math.abs(a.length-b.length)>1)return false;
-  let i=0,j=0,d=0;while(i<a.length&&j<b.length){if(a[i]===b[j]){i++;j++;continue;}if(++d>1)return false;if(a.length>b.length)i++;else if(b.length>a.length)j++;else{i++;j++;}}return d+(i<a.length||j<b.length?1:0)<=1;
-}
+import {canonSmart,parseSmartQuery,matchesSmartQuery,normalizeResidenceFilter,scoreSearchRecord} from './smart-search.js?v=0786';
 
 export function prepareFilters(filters={}){
   const today=new Date();today.setHours(0,0,0,0);
-  return {...filters,today:today.getTime(),residence:norm(filters.residence||''),queryWords:canonSearch(filters.q||'').split(' ').filter(Boolean)};
+  const smartQuery=parseSmartQuery(filters.q||'');
+  return {...filters,today:today.getTime(),residence:normalizeResidenceFilter(filters.residence||''),queryWords:smartQuery.tokens,smartQuery};
 }
 export function createSearchRecord(p){
+  p=compactProperty(p);
   const timestamp=propertyTimestamp(p),day=new Date(timestamp);day.setHours(0,0,0,0);
-  const normalizedSearchText=canonSearch([p.operation,p.property_type,p.municipality,p.zone,p.zone_detected,p.residence,p.complex_detected,p.sender,p.group,...(p.location_terms||[]),p.text,p.normalized].filter(Boolean).join(' '));
+  const normalizedSearchText=canonSmart([p.operation,p.property_type,p.municipality,p.zone,p.zone_detected,p.residence,p.complex_detected,p.sender,p.group,...(p.location_terms||[]),p.text,p.normalized].filter(Boolean).join(' '));
   const normalizedLocation=normLoc([p.municipality,p.zone,p.zone_detected,p.residence,p.complex_detected,...(p.location_terms||[]),...(p.zone_matches||[]).map(x=>x.nombre),...extractLocationTerms(p.text||'',p.zone),p.text].filter(Boolean).join(' '));
-  const record={...p,timestamp,day:day.getTime(),time:String(p.time||''),normalizedSearchText,words:normalizedSearchText.split(' ').filter(Boolean),normalizedLocation,normalizedMunicipality:normLoc([p.municipality,p.zone,p.text].filter(Boolean).join(' ')),normalizedResidence:norm(p.residence||''),normalizedText:norm(p.text||''),isDemand:isDemandRequest(p.text||''),hasPhone:!!(p.phone||p.resolved_phone)};
+  const record={...p,timestamp,day:day.getTime(),time:String(p.time||''),normalizedSearchText,words:normalizedSearchText.split(' ').filter(Boolean),normalizedLocation,normalizedMunicipality:normLoc([p.municipality,p.zone,p.text].filter(Boolean).join(' ')),normalizedResidence:norm([p.residence,p.complex_detected].filter(Boolean).join(' ')),normalizedText:norm(p.text||''),isDemand:isDemandRequest(p.text||''),hasPhone:!!(p.phone||p.resolved_phone)};
   for(const key of ['text','location_terms','zone_matches','normalized','sender','group','date','date_iso','date_order'])delete record[key];
   return record;
 }
 export function matchesSearchRecord(p, f) {
   const days=p.timestamp?Math.floor((f.today-p.day)/86400000):9999;
   if(days<0||days>60||p.isDemand)return false;
-  for(const t of f.queryWords){
-    if(p.normalizedSearchText.includes(t))continue;
-    if(t.length>=5&&p.words.some(w=>w.length>=4&&editDistance1(t,w)))continue;
-    return false;
-  }
+  if(!matchesSmartQuery(p,f.smartQuery,p.normalizedSearchText,p.words,f))return false;
   if (f.operation && p.operation !== f.operation) return false;
   const types=Array.isArray(f.property_types)?f.property_types.filter(Boolean):[];
   if(types.length && !types.includes(p.property_type)) return false;
@@ -89,4 +77,4 @@ export function matchesSearchRecord(p, f) {
   }
   return true;
 }
-
+export {scoreSearchRecord};

@@ -1,4 +1,4 @@
-import {createSearchRecord, matchesSearchRecord, prepareFilters} from './search-index.js?v=0786';
+import {createSearchRecord, matchesSearchRecord, prepareFilters, scoreSearchRecord} from './search-index.js?v=0786';
 
 // Persistent, isolated from ZIP ingestion. All derived inventory stays in this worker.
 export function installSearchWorker(port){
@@ -21,7 +21,8 @@ export function installSearchWorker(port){
         }
         if(cancelled())continue;
         const mode=query.sortMode;
-        const compare=(a,b)=>mode==='price_asc'?(a.price_usd??Infinity)-(b.price_usd??Infinity):mode==='price_desc'?(b.price_usd??-1)-(a.price_usd??-1):mode==='appearances'?(b.appearances||0)-(a.appearances||0):b.timestamp-a.timestamp||b.time.localeCompare(a.time);
+        const scoreMap=mode==='relevance'?new Map(rows.map(r=>[r.id,scoreSearchRecord(r,filters)])):null;
+        const compare=(a,b)=>mode==='relevance'?(scoreMap.get(b.id)-scoreMap.get(a.id))||(b.timestamp-a.timestamp)||b.time.localeCompare(a.time):mode==='price_asc'?(a.price_usd??Infinity)-(b.price_usd??Infinity):mode==='price_desc'?(b.price_usd??-1)-(a.price_usd??-1):mode==='appearances'?(b.appearances||0)-(a.appearances||0):b.timestamp-a.timestamp||b.time.localeCompare(a.time);
         let buffer=new Array(rows.length),work=0;
         for(let width=1;width<rows.length&&!cancelled();width*=2){
           for(let start=0;start<rows.length&&!cancelled();start+=width*2){

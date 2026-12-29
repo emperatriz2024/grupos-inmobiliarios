@@ -13,8 +13,20 @@ self.onmessage=async({data})=>{
   let raw=[],valid=[],consolidated=[],core={};
   const task=async(name,run)=>{await pause();try{await run();self.postMessage({type:'task',name,ok:true});}catch(e){self.postMessage({type:'task',name,ok:false,error:{name:e.name,message:String(e.message).slice(0,180)}});}};
   try{
-    await task('price_audit',async()=>{raw=await db.getAllProperties();for(let i=0;i<raw.length;i+=100){const pending=raw.slice(i,i+100).filter(p=>p.price_audit_version!=='0600');if(pending.length)await db.patchPropertyPriceAudits(pending.map(auditExistingPropertyPrice));await pause();}});
-    await task('radar_core',async()=>{raw=await db.getAllProperties();valid=raw.filter(p=>{const r=recencyInfo(p);return r.days<=60&&!isDemandRequest(p.text||'');});consolidated=consolidateProperties(valid);core=await db.syncRadarCore(valid,consolidated);});
+    await task('price_audit',async()=>{await db.iterateProperties(async batch=>{const pending=batch.filter(p=>p.price_audit_version!=='0600');if(pending.length)await db.patchPropertyPriceAudits(pending.map(auditExistingPropertyPrice));await pause();});});
+    await task('radar_core',async()=>{
+      raw=await db.getCompactProperties();valid=raw.filter(p=>{const r=recencyInfo(p);return r.days<=60&&!isDemandRequest(p.text||'');});consolidated=consolidateProperties(valid);raw=[];valid=[];
+      core={touchedMasterIds:[]};
+      for(const row of consolidated){
+        const ids=row.merged_ids||[row.id];
+        for(let offset=0;offset<ids.length;offset+=32){
+          const originals=await db.getPropertiesByIds(ids.slice(offset,offset+32));
+          const result=await db.syncRadarCore(originals,[row]);
+          core.touchedMasterIds.push(...result.touchedMasterIds);originals.length=0;await pause();
+        }
+      }
+      consolidated=[];core.touchedMasterIds=[...new Set(core.touchedMasterIds)];
+    });
     await task('demand_engine',async()=>{if(data.demandEnabled){await db.mirrorLegacyBuyersToDemands();if(core.touchedMasterIds?.length)await db.runDemandOpportunityMatching({trigger_type:'INVENTORY_REFRESH',trigger_entity_id:core.touchedMasterIds});}});
     await task('buyer_matching',async()=>{
       const buyers=await db.getBuyers(),masters=await db.getMasterProperties();

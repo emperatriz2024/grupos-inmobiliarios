@@ -1,4 +1,4 @@
-const FIELDS=['id','operation','property_type','municipality_id','municipality','zone_id','zone','zone_detected','residence','complex_detected','price_usd','bedrooms','bathrooms','parking','area_m2','planta_100','planta_electrica','pozo','tanque','amoblado','financiamiento','piscina','phone','resolved_phone','date','date_iso','date_order','appearances','time','text','location_terms','zone_matches','normalized','sender','group'];
+import {compactProperty} from './inventory-projection.js?v=0787';
 const breathe=()=>new Promise(resolve=>setTimeout(resolve,0));
 export class SearchWorkerController{
   constructor({workerFactory=(classic=false)=>new Worker(new URL(classic?'./search-worker-classic.js?v=0786':'./search-worker.js?v=0786',import.meta.url),classic?{}:{type:'module'}),onStatus=()=>{},onMetric=()=>{}}={}){
@@ -42,9 +42,8 @@ export class SearchWorkerController{
       const started=performance.now(),records=[];
       // At most 250 compact records; never clone photos, attachments or original objects.
       do{
-        const p=properties[offset++],projection={};for(const key of FIELDS)projection[key]=p[key];
-        if(!projection.phone)projection.phone=p.sources?.find(s=>s.phone)?.phone;
-        records.push(projection);this.propertyMap.set(p.id,p);
+        const p=properties[offset++],projection=compactProperty(p);
+        records.push(projection);this.propertyMap.set(p.id,projection);
       }while(offset<properties.length&&records.length<250&&performance.now()-started<8);
       const ack=new Promise(resolve=>{const timer=this.deadline('batch',()=>{if(revision===this.revision)this.fail(Object.assign(new Error('Sin ACK durante 5 segundos · batch '+batch),{name:'TimeoutError'}));});this.waiters.set(batch,value=>{this.clearTimer(timer);resolve(value);});});
       this.worker.postMessage({type:'batch',revision,batch,records});this.metric('indexTransferTaskMs',started);

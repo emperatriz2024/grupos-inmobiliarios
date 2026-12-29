@@ -26,27 +26,35 @@ export function isDemandActive(demand={},at=Date.now()){
   return Number.isFinite(expires)&&expires>=Number(at);
 }
 
+const DEMAND_NUM_WORDS={un:'1',una:'1',uno:'1',dos:'2',tres:'3',cuatro:'4',cinco:'5',seis:'6',siete:'7',ocho:'8',nueve:'9',diez:'10'};
 export function parseDemandRequest(message={},options={}){
   const text=String(message.text||message.raw_text||'').trim();
   if(!isDemandRequest(text))return null;
+  const textNums=text.replace(/\b(un|una|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\b(?=\s*(?:hab(?:itaciones?|s)?|cuartos?|alcobas?|ba[ñn]os?|puestos?|estac(?:ionamientos?)?)\b)/gi,(_,w)=>DEMAND_NUM_WORDS[w.toLowerCase()]||w);
   const price=[...text.matchAll(/(?:hasta|max(?:imo|ima)?|tope|presupuesto)?\s*(?:usd|us\$|\$)\s*([\d.,]+)|(?:hasta|max(?:imo|ima)?|tope|presupuesto)\s*([\d.,]+)\s*(?:usd|d[oó]lares?|\$)?/gi)]
     .map(match=>Number(String(match[1]||match[2]||'').replace(/\D/g,''))).filter(Number.isFinite).filter(Boolean).at(-1)||null;
-  const spaces=(pattern)=>{const match=text.match(pattern);return match?Number(match[1]):null;};
-  const typeMatch=text.match(/\b(apartamento|apto|casa|quinta|town\s*house|townhouse|penthouse|terreno|parcela|local|oficina|galp[oó]n|anexo)\b/i);
+  const spaces=(pattern)=>{const match=textNums.match(pattern);return match?Number(match[1]):null;};
+  const typeMatch=text.match(/\b(apartamento|apto|casa|quinta|town\s*house|townhouse|th|penthouse|ph|terreno|parcela|local(?:\s+comercial)?|oficina|galp[oó]n|anexo)\b/i);
+  const normType=raw=>{const t=String(raw||'').toLowerCase().trim();if(t==='apto')return 'apartamento';if(t==='th'||/^town\s*house$/.test(t))return 'townhouse';if(t==='ph')return 'penthouse';if(t==='quinta')return 'casa';return raw;};
   const operation=/\b(?:alquiler|alquilar|arrendar|renta)\b/i.test(text)?'Alquiler':'Venta';
   const resolved=options.resolveTerritory?.(text)||null;
   const sourceChannel=message.source_channel||message.sourceChannel||options.sourceChannel||'manual';
   const sourceId=message.external_message_id||message.messageId||message.source_id||message.sourceId||null;
   const requester=String(message.requester_observed||message.author_id||message.authorIdentifier||message.sender||'').trim()||null,observedAt=message.received_at||message.timestamp||new Date().toISOString();
+  const activeDays=Math.max(1,Number(options.activeDays||MARKET_DEMAND_ACTIVE_DAYS));
   const sourceFingerprint=sourceId?`${sourceChannel}|${sourceId}`:`${sourceChannel}|${norm(text)}|${requester||''}`;
   const demand={
     id:null,workspace_id:message.workspace_id||'local',client_id:null,
     origin:options.origin||'MARKET',status:'ACTIVE',source_channel:sourceChannel,source_id:sourceId,
-    source_fingerprint:sourceFingerprint,requester_observed:requester,raw_text:text,operation,property_types:typeMatch?[typeMatch[1].replace(/apto/i,'apartamento')]:[],
+    source_fingerprint:sourceFingerprint,requester_observed:requester,
+    requester_phone:String(message.phone||message.requester_phone||'').trim()||null,
+    group_name:String(message.group||message.groupName||message.group_name||'').trim()||null,
+    raw_text:text,operation,property_types:typeMatch?[normType(typeMatch[1])]:[],
+    municipality_ids:resolved?.municipality_ids||[],
     territory_ids:resolved?.territory_ids||(resolved?.id?[resolved.id]:[]),territory_query:resolved?.query||null,
-    max_price:price,min_bedrooms:spaces(/\b(\d{1,2})\s*(?:hab(?:itaciones?)?|cuartos?)\b/i),
-    min_bathrooms:spaces(/\b(\d{1,2})\s*ba[ñn]os?\b/i),min_parking:spaces(/\b(\d{1,2})\s*(?:puestos?|estacionamientos?)\b/i),
-    budget_tolerance:Number(options.budgetTolerance||0),first_seen_at:observedAt,last_seen_at:observedAt,expires_at:addDays(observedAt,MARKET_DEMAND_ACTIVE_DAYS),created_at:observedAt,updated_at:observedAt
+    max_price:price,min_bedrooms:spaces(/\b(\d{1,2})\s*(?:hab(?:itaciones?|s)?|cuartos?|alcobas?|h)\b/i),
+    min_bathrooms:spaces(/\b(\d{1,2})\s*(?:ba[ñn]os?|b)\b/i),min_parking:spaces(/\b(\d{1,2})\s*(?:puestos?|estac(?:ionamientos?)?|pe)\b/i),
+    budget_tolerance:Number(options.budgetTolerance||0),first_seen_at:observedAt,last_seen_at:observedAt,expires_at:addDays(observedAt,activeDays),created_at:observedAt,updated_at:observedAt
   };
   demand.criteria_fingerprint=demandCriteriaFingerprint(demand);
   demand.id=`demand_${stableHash(`${demand.workspace_id}|${demand.origin}|${requester||sourceFingerprint}|${demand.criteria_fingerprint}`)}`;
